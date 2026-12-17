@@ -229,7 +229,9 @@ def main(stdscr):
     else :
         telescope = NexStarScope(stdscr=stdscr)
 
-    loop = asyncio.get_event_loop()
+    # get_event_loop() does not create a loop on Python 3.14+, so create and set one.
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     
     scope = loop.run_until_complete(
                 asyncio.start_server(handle_port2000, host='', port=2000))
