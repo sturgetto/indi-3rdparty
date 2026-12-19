@@ -402,7 +402,11 @@ class CelestronAUX :
         int response_data_size;
         int aux_tty_read(char *buf, int bufsiz, int timeout, int *n);
         int aux_tty_write (char *buf, int bufsiz, float timeout, int *n);
-        bool tty_set_speed(speed_t speed);
+        bool tty_set_speed(speed_t speed, bool useFlowControl);
+        /// Connect over serial on whichever port type the motor controllers answer, saved one first.
+        bool probeSerialPortTypes();
+        /// Set baud rate and flow control for one port type and detect a hand controller on USB/HC.
+        bool setupSerialPortType(int portType);
         bool configureSerialPort(bool useFlowControl);
 
         // connection
@@ -548,6 +552,9 @@ class CelestronAUX :
         static constexpr uint32_t BUFFER_SIZE {10240};
         // seconds
         static constexpr uint8_t READ_TIMEOUT {1};
+        static constexpr uint8_t HC_READ_TIMEOUT {2};
+        static constexpr int HC_DETECT_ATTEMPTS {3};
+        static constexpr int MAX_PREAMBLE_SKIP {256};
         // ms
         static constexpr uint8_t CTS_TIMEOUT {100};
         // Coord Wrap

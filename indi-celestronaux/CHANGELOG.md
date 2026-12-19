@@ -1,5 +1,12 @@
 # Changelog - indi-celestronaux System Tests
 
+## [2026-12-18 16:10] - Version 1.10.0 - Serial Port-Type Auto-Detection
+- **Connects whichever way the cable is wired**: on a serial connection the driver tries the saved Port Type first, then the other one (AUX/PC at 19200, USB/HC at 9600), and saves the one the motor controllers answer on
+- **AUX/PC without CTS**: kernel RTS/CTS flow control is enabled only when CTS answers, so a port that never raises CTS no longer holds back every byte
+- **Hand controller detection**: the 'V' query is retried three times with a 2 s timeout, and replies of any length up to '#' are accepted
+- **Bounded preamble search**: reading an AUX reply gives up after 256 non-preamble bytes instead of reading forever
+- **Tests**: `tests/serial/test_port_type_probe.py` runs the driver against a fake hand controller and a noisy line on a pseudo-terminal
+
 ## [2026-12-15] - Version 1.9.0 - Mount Model Table and Battery
 - **Full mount model table** taken from CPWI's `celestron_mounts.csv` (CPWI 2.5.10.3), giving model names, GEM/Alt-Az type and battery support
 - **Mount-type warnings**: warns when the configured mount type contradicts the detected model

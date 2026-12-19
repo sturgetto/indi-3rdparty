@@ -124,51 +124,17 @@ bool CelestronAUX::Handshake()
     LOGF_DEBUG("CAUX: connect %d (%s)", PortFD, (getActiveConnection() == serialConnection) ? "serial" : "net");
     if (PortFD > 0)
     {
+        bool connected;
         if (getActiveConnection() == serialConnection)
-        {
-            // Configure serial port to prevent CP210x DTR/RTS reset on open
-            // AUX/PC port (19200 baud) uses hardware flow control (RTS/CTS)
-            // HC/USB port (9600 baud) does not use flow control
-            bool useFlowControl = (PortTypeSP[PORT_AUX_PC].getState() == ISS_ON);
-            if (!configureSerialPort(useFlowControl))
-                return false;
-
-            if (PortTypeSP[PORT_AUX_PC].getState() == ISS_ON)
-            {
-                serialConnection->setDefaultBaudRate(Connection::Serial::B_19200);
-                if (!tty_set_speed(B19200))
-                    return false;
-                m_IsRTSCTS = detectRTSCTS();
-            }
-            else
-            {
-                serialConnection->setDefaultBaudRate(Connection::Serial::B_9600);
-                if (!tty_set_speed(B9600))
-                {
-                    LOG_ERROR("Cannot set serial speed to 9600 baud.");
-                    return false;
-                }
-
-                // wait for speed to settle
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
-                LOG_INFO("Setting serial speed to 9600 baud.");
-
-                // detect if connected to HC port or to mount USB port
-                // ask for HC version
-                char version[10];
-                if ((m_isHandController = detectHC(version, 10)))
-                    LOGF_INFO("Detected Hand Controller (v%s) serial connection.", version);
-                else
-                    LOG_INFO("Detected Mount USB serial connection.");
-            }
-        }
+            connected = probeSerialPortTypes();
         else
+        {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            LOG_DEBUG("Communicating with mount motor controllers...");
+            connected = getVersion(AZM) && getVersion(ALT);
+        }
 
-        // read firmware version, if read ok, detected scope
-        LOG_DEBUG("Communicating with mount motor controllers...");
-        if (getVersion(AZM) && getVersion(ALT))
+        if (connected)
         {
             LOG_INFO("Got response from target ALT or AZM.");
         }
@@ -234,6 +200,86 @@ bool CelestronAUX::Handshake()
         return false ;
     }
 
+}
+
+/////////////////////////////////////////////////////////////////////////////////////
+/// The same USB-serial adapter may be wired to the mount's AUX/PC port or to the
+/// hand controller, and nothing on the host side tells them apart. Try the saved
+/// port type first, then the other one, and keep whichever the motor controllers
+/// answer on. Every probe is a read-only version query.
+/////////////////////////////////////////////////////////////////////////////////////
+bool CelestronAUX::probeSerialPortTypes()
+{
+    const int preferred = (PortTypeSP.findOnSwitchIndex() == PORT_HC_USB) ? PORT_HC_USB : PORT_AUX_PC;
+    const int order[2] = {preferred, preferred == PORT_AUX_PC ? PORT_HC_USB : PORT_AUX_PC};
+
+    for (int portType : order)
+    {
+        if (!setupSerialPortType(portType))
+            continue;
+
+        LOG_DEBUG("Communicating with mount motor controllers...");
+        if (getVersion(AZM) && getVersion(ALT))
+        {
+            if (portType != preferred)
+            {
+                PortTypeSP.reset();
+                PortTypeSP[portType].setState(ISS_ON);
+                PortTypeSP.setState(IPS_OK);
+                PortTypeSP.apply();
+                m_ConfigPortType = portType;
+                saveConfig(true, PortTypeSP.getName());
+                LOGF_INFO("Mount answered on port type %s; saved it as the new port type.", PortTypeSP[portType].getLabel());
+            }
+            return true;
+        }
+
+        LOGF_WARN("No answer from the motor controllers on port type %s.", PortTypeSP[portType].getLabel());
+    }
+
+    return false;
+}
+
+/////////////////////////////////////////////////////////////////////////////////////
+///
+/////////////////////////////////////////////////////////////////////////////////////
+bool CelestronAUX::setupSerialPortType(int portType)
+{
+    m_isHandController = false;
+    m_IsRTSCTS = false;
+    tcflush(PortFD, TCIOFLUSH);
+
+    if (portType == PORT_AUX_PC)
+    {
+        // The AUX/PC port talks at 19200 baud and, on mounts that drive CTS, half duplex with RTS/CTS.
+        // Without CTS, kernel flow control would hold back every byte, so it is only enabled when CTS answers.
+        serialConnection->setDefaultBaudRate(Connection::Serial::B_19200);
+        if (!configureSerialPort(false) || !tty_set_speed(B19200, false))
+            return false;
+        m_IsRTSCTS = detectRTSCTS();
+        if (m_IsRTSCTS && (!configureSerialPort(true) || !tty_set_speed(B19200, true)))
+            return false;
+        LOGF_INFO("Trying AUX/PC port at 19200 baud (%s).", m_IsRTSCTS ? "RTS/CTS" : "no flow control");
+        return true;
+    }
+
+    serialConnection->setDefaultBaudRate(Connection::Serial::B_9600);
+    if (!configureSerialPort(false) || !tty_set_speed(B9600, false))
+    {
+        LOG_ERROR("Cannot set serial speed to 9600 baud.");
+        return false;
+    }
+
+    // wait for speed to settle
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    LOG_INFO("Trying USB/HC port at 9600 baud.");
+
+    char version[16];
+    if ((m_isHandController = detectHC(version, sizeof(version))))
+        LOGF_INFO("Detected Hand Controller (v%s) serial connection.", version);
+    else
+        LOG_INFO("No hand controller answered; trying direct mount USB connection.");
+    return true;
 }
 
 /////////////////////////////////////////////////////////////////////////////////////
@@ -3618,11 +3664,18 @@ bool CelestronAUX::serialReadResponse(AUXCommand c)
     {
         // if connected to AUX or PC ports, receive AUX command response.
         // search for packet preamble (0x3b)
+        // A device that is not speaking AUX can keep sending bytes, so give up after a bounded amount of noise.
         int bytes_read;
+        int skipped = 0;
         do
         {
             if (aux_tty_read((char * )buf, 1, READ_TIMEOUT, &bytes_read) != TTY_OK)
                 return false;
+            if (buf[0] != 0x3b && ++skipped > MAX_PREAMBLE_SKIP)
+            {
+                LOG_DEBUG("No AUX packet preamble found in serial data. Dropping out.");
+                return false;
+            }
         }
         while (buf[0] != 0x3b);
 
@@ -3670,7 +3723,8 @@ bool CelestronAUX::serialReadResponse(AUXCommand c)
         // if last char is not '#', there was an error.
         if (buf[response_data_size + 5] != '#')
         {
-            LOGF_ERROR("Resp. char %d is %2.2x ascii %c", response_bytes_read, buf[response_data_size + 5], (char)buf[response_data_size + 5]);
+            LOGF_ERROR("Resp. char %d is %2.2x ascii %c", response_bytes_read, buf[response_data_size + 5],
+                       (char)buf[response_data_size + 5]);
             AUXBuffer b(buf + 5, buf + 5 + response_bytes_read);
             hex_dump(hexbuf, b, b.size());
             LOGF_ERROR("RES <%s>", hexbuf);
@@ -3902,7 +3956,7 @@ bool CelestronAUX::detectRTSCTS()
 bool CelestronAUX::detectHC(char *version, size_t size)
 {
     AUXBuffer b;
-    char buf[3];
+    char buf[8];
 
     b.resize(1);
     b[0] = 'V';
@@ -3911,20 +3965,35 @@ bool CelestronAUX::detectHC(char *version, size_t size)
     if ( PortFD <= 0 )
         return false;
 
-    // Flush any transient garbage bytes from the UART buffer
-    tcflush(PortFD, TCIOFLUSH);
+    // A hand controller that has just been powered or woken may miss the first query, and
+    // replies to 'V' differ in length between hand controller generations. Retry, and take
+    // the first two bytes of whatever comes before the terminating '#' as major.minor.
+    size_t len = 0;
+    for (int attempt = 0; attempt < HC_DETECT_ATTEMPTS && len == 0; attempt++)
+    {
+        // Flush any transient garbage bytes from the UART buffer
+        tcflush(PortFD, TCIOFLUSH);
 
-    // send get firmware version command
-    if (sendBuffer(b) != (int)b.size())
-        return false;
+        // send get firmware version command
+        if (sendBuffer(b) != (int)b.size())
+            return false;
 
-    // read response
-    int n;
-    if (aux_tty_read((char * )buf, 3, READ_TIMEOUT, &n) != TTY_OK)
-        return false;
+        size_t got = 0;
+        int n;
+        while (got < sizeof(buf) && tty_read(PortFD, buf + got, 1, HC_READ_TIMEOUT, &n) == TTY_OK && n == 1)
+        {
+            if (buf[got] == '#')
+            {
+                len = got;
+                break;
+            }
+            got++;
+        }
+        if (len < 2)
+            len = 0;
+    }
 
-    // non error response must end with '#'
-    if (buf[2] != '#')
+    if (len == 0)
         return false;
 
     // return printable HC version
@@ -4027,7 +4096,7 @@ int CelestronAUX::aux_tty_write(char *buf, int bufsiz, float timeout, int *n)
 /////////////////////////////////////////////////////////////////////////////////////
 ///
 /////////////////////////////////////////////////////////////////////////////////////
-bool CelestronAUX::tty_set_speed(speed_t speed)
+bool CelestronAUX::tty_set_speed(speed_t speed, bool useFlowControl)
 {
     struct termios tty_setting;
 
@@ -4044,8 +4113,6 @@ bool CelestronAUX::tty_set_speed(speed_t speed)
     }
 
     // Preserve port configuration flags (CLOCAL, HUPCL, CRTSCTS) after baud rate change
-    // AUX/PC port (19200 baud) uses hardware flow control, HC/USB port (9600 baud) does not
-    bool useFlowControl = (PortTypeSP[PORT_AUX_PC].getState() == ISS_ON);
     tty_setting.c_cflag |= CLOCAL;     // Don't assert DTR/RTS on open
     tty_setting.c_cflag &= ~HUPCL;     // Don't drop DTR/RTS on close
     if (useFlowControl)
